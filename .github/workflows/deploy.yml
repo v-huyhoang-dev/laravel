@@ -1,0 +1,171 @@
+name: 🚀 Build, Push & Deploy
+
+on:
+  push:
+    branches:
+      - main      # Merge vào main => deploy Production
+      - develop   # Merge vào develop => deploy Staging (nếu có)
+  workflow_dispatch: # Cho phép chạy thủ công từ GitHub UI
+
+# ============================================================
+# Biến dùng chung toàn bộ workflow
+# ============================================================
+env:
+  DOCKER_REGISTRY: docker.io              # Docker Hub
+  IMAGE_NAME: ${{ github.repository }}    # vd: your-org/laravel-app
+  # Nếu dùng GHCR thay vì Docker Hub, đổi thành:
+  # DOCKER_REGISTRY: ghcr.io
+  # IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  # ============================================================
+  # JOB 1: Chạy Test tự động trước khi build
+  # ============================================================
+  test:
+    name: 🧪 Run Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          extensions: mbstring, pdo_mysql, redis
+          coverage: none
+
+      - name: Copy .env.example
+        run: cp .env.example .env
+
+      - name: Install Composer dependencies
+        run: composer install --prefer-dist --no-scripts --no-ansi --no-interaction --no-progress
+
+      - name: Generate Application Key
+        run: php artisan key:generate
+
+      - name: Run Pest Tests
+        run: php artisan test --compact
+
+  # ============================================================
+  # JOB 2: Build Docker Image và Push lên Docker Hub
+  # ============================================================
+  build-and-push:
+    name: 🐳 Build & Push Docker Image
+    runs-on: ubuntu-latest
+    needs: test  # Chỉ chạy nếu test pass
+    outputs:
+      # Truyền image tag sang job tiếp theo để deploy đúng version
+      image_tag: ${{ steps.meta.outputs.tags }}
+      image_version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # Tăng tốc build bằng QEMU (nếu cần build multi-platform)
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      # Dùng BuildKit để có multi-stage build và cache
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # Đăng nhập vào Docker Hub
+      # Cần tạo Secrets trong GitHub: DOCKER_USERNAME và DOCKER_TOKEN
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_TOKEN }}
+
+      # Tạo tag tự động:
+      # - main   => :latest, :1.2.3 (nếu push tag), :sha-abc1234
+      # - develop => :develop, :sha-abc1234
+      - name: Extract Docker metadata (tags, labels)
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.DOCKER_REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha,prefix=sha-,format=short
+
+      # Build và push lên Docker Hub
+      - name: Build and Push image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ./docker/php/Dockerfile
+          target: production      # Build đúng stage production
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          # Cache layer từ lần build trước để tăng tốc
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # ============================================================
+  # JOB 3: Deploy lên Server Production
+  # Chỉ deploy khi push vào nhánh main
+  # ============================================================
+  deploy-production:
+    name: 🌐 Deploy to Production
+    runs-on: ubuntu-latest
+    needs: build-and-push   # Chỉ deploy sau khi build thành công
+    if: github.ref == 'refs/heads/main'  # Chỉ chạy với nhánh main
+    environment: production  # Dùng GitHub Environment để review/approve
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # SSH vào server production, kéo image mới và restart container
+      # Cần tạo Secrets: SERVER_HOST, SERVER_USER, SERVER_SSH_KEY, SERVER_PORT
+      - name: Deploy via SSH to Production Server
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER }}
+          key: ${{ secrets.SERVER_SSH_KEY }}
+          port: ${{ secrets.SERVER_PORT || 22 }}
+          script: |
+            # Di chuyển vào thư mục project trên server
+            cd /var/www/laravel
+
+            # Đăng nhập Docker Hub trên server để pull private image
+            echo "${{ secrets.DOCKER_TOKEN }}" | docker login -u "${{ secrets.DOCKER_USERNAME }}" --password-stdin
+
+            # Kéo image mới nhất về server
+            docker compose -f docker-composer.yml -f docker-composer.prod.yml pull
+
+            # Chạy Migration (sử dụng container tạm thời, không ảnh hưởng container đang chạy)
+            docker compose -f docker-composer.yml -f docker-composer.prod.yml run --rm app php artisan migrate --force
+
+            # Khởi động lại các service với image mới (Rolling update - không có downtime)
+            docker compose -f docker-composer.yml -f docker-composer.prod.yml up -d --no-deps app nginx queue scheduler
+
+            # Xoá các image cũ không dùng nữa để tiết kiệm disk
+            docker image prune -f
+
+            echo "✅ Deployment completed successfully!"
+
+  # ============================================================
+  # JOB 4: Thông báo kết quả (tùy chọn)
+  # ============================================================
+  notify:
+    name: 🔔 Notify Result
+    runs-on: ubuntu-latest
+    needs: [test, build-and-push, deploy-production]
+    if: always()   # Chạy dù job trước thành công hay thất bại
+    steps:
+      - name: Notify deployment status
+        run: |
+          if [ "${{ needs.deploy-production.result }}" == "success" ]; then
+            echo "✅ Deploy thành công! Image: ${{ needs.build-and-push.outputs.image_version }}"
+          elif [ "${{ needs.deploy-production.result }}" == "skipped" ]; then
+            echo "⏭️ Deploy bị bỏ qua (không phải nhánh main hoặc test thất bại)"
+          else
+            echo "❌ Deploy thất bại!"
+          fi
+          # Tùy chọn: Gửi thông báo Slack/Email/Telegram ở đây

@@ -1,0 +1,106 @@
+version: "3.9"
+
+# ============================================================
+# docker-composer.prod.yml
+# Override chuyên biệt cho môi trường PRODUCTION thực tế.
+# Dùng kết hợp với docker-composer.yml:
+#   docker compose -f docker-composer.yml -f docker-composer.prod.yml up -d
+#
+# Khác biệt so với Base:
+#   - Pull image từ Docker Registry thay vì build local
+#   - Bật logging có rotation để tránh đầy disk
+#   - Có thể cấu hình SSL/TLS hoặc trỏ ra Nginx bên ngoài
+# ============================================================
+
+services:
+  # ================================
+  # PHP-FPM Application
+  # Trên production: Pull image đã build sẵn từ Registry
+  # thay vì build lại từ source code.
+  # ================================
+  app:
+    # Không build lại, chỉ pull image từ registry
+    build: !reset null
+    image: ${DOCKER_REGISTRY:-}laravel-app:${IMAGE_TAG:-latest}
+    deploy:
+      replicas: ${APP_REPLICAS:-1}
+      update_config:
+        # Rolling update: thay 1 container mỗi lần
+        parallelism: 1
+        delay: 10s
+        failure_action: rollback
+      restart_policy:
+        condition: on-failure
+        max_attempts: 3
+      resources:
+        limits:
+          cpus: '2'
+          memory: 1G
+        reservations:
+          cpus: '0.5'
+          memory: 512M
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "50m"   # Mỗi file log tối đa 50MB
+        max-file: "5"     # Giữ tối đa 5 file log xoay vòng
+
+  # ================================
+  # Nginx Web Server
+  # ================================
+  nginx:
+    ports:
+      - "${NGINX_HOST_PORT:-80}:80"
+      # Nếu dùng HTTPS trực tiếp qua Nginx (không có Load Balancer):
+      # - "${NGINX_HOST_SSL_PORT:-443}:443"
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+  # ================================
+  # Queue Worker
+  # ================================
+  queue:
+    image: ${DOCKER_REGISTRY:-}laravel-app:${IMAGE_TAG:-latest}
+    build: !reset null
+    deploy:
+      replicas: ${QUEUE_WORKERS:-2}
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "20m"
+        max-file: "3"
+
+  # ================================
+  # Scheduler
+  # ================================
+  scheduler:
+    image: ${DOCKER_REGISTRY:-}laravel-app:${IMAGE_TAG:-latest}
+    build: !reset null
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ================================
+  # MySQL
+  # ================================
+  mysql:
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "50m"
+        max-file: "5"
+
+  # ================================
+  # Redis
+  # ================================
+  redis:
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
